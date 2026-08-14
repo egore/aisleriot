@@ -564,13 +564,31 @@
                           (#t (G_"Move ~a onto the unknown card."))))
                    (#t (G_"Move ~a onto the unknown card."))))))
 
+; Build a type-0 hint that also tells the user interface which cards the hint
+; is about, so that it can flash them instead of only describing them in words.
+; The trailing location elements are optional: a plain (list 0 message) stays
+; valid, and games that cannot point at any particular card may keep using it.
+;   from-slot       - slot the cards move off, or -1 if not applicable
+;   from-slot-count - how many cards move off the top of from-slot
+;   to-slot         - slot the cards move onto, or -1 if not applicable
+(define (hint-slot-or-none slot)
+  (if (integer? slot) slot -1))
+
+(define-public (hint-with-location message from-slot from-slot-count to-slot)
+  (list 0 message
+        (hint-slot-or-none from-slot)
+        (if (integer? from-slot-count) from-slot-count 1)
+        (hint-slot-or-none to-slot)))
+
 (define-public (hint-move from-slot from-slot-count to-slot)
   (if (= from-slot to-slot)
-      (list 0 (format #f (hint-get-dest-format to-slot (list-tail (get-cards to-slot) from-slot-count)) (get-name (get-nth-card from-slot from-slot-count))))
-      (list 0 (format #f (hint-get-dest-format to-slot (get-cards to-slot)) (get-name (get-nth-card from-slot from-slot-count))))))
+      (hint-with-location (format #f (hint-get-dest-format to-slot (list-tail (get-cards to-slot) from-slot-count)) (get-name (get-nth-card from-slot from-slot-count)))
+                          from-slot from-slot-count to-slot)
+      (hint-with-location (format #f (hint-get-dest-format to-slot (get-cards to-slot)) (get-name (get-nth-card from-slot from-slot-count)))
+                          from-slot from-slot-count to-slot)))
 
 (define-public (hint-click slot-id hint-string)
-  (list 0 hint-string))
+  (hint-with-location hint-string slot-id 1 -1))
 
 (define (get-remove-string card)
   (let ((value (get-value card)) (suit (get-suit card)))

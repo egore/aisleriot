@@ -903,6 +903,7 @@ static void
 show_hint_cb (GtkAction *action,
               AisleriotWindow *window)
 {
+  AisleriotHint hint;
   char *message;
   GtkWidget *dialog;
 
@@ -918,9 +919,24 @@ show_hint_cb (GtkAction *action,
   if (aisleriot_game_get_state (window->game) != GAME_RUNNING)
     return;
 
-  message = aisleriot_game_get_hint (window->game);
-  if (!message)
+  if (!aisleriot_game_get_hint (window->game, &hint))
     return;
+
+  /* When the hint points at particular cards, flash them on the board
+   * instead of interrupting play with a dialogue.
+   */
+  if (aisleriot_hint_has_location (&hint) &&
+      aisleriot_board_flash_hint (window->board,
+                                  hint.from_slot_id,
+                                  hint.n_cards,
+                                  hint.to_slot_id)) {
+    aisleriot_hint_clear (&hint);
+    return;
+  }
+
+  message = hint.message;
+  hint.message = NULL;
+  aisleriot_hint_clear (&hint);
 
   dialog = gtk_message_dialog_new_with_markup (GTK_WINDOW (window),
                                                GTK_DIALOG_DESTROY_WITH_PARENT,

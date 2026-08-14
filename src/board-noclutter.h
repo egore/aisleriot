@@ -51,5 +51,10 @@ GtkWidget *aisleriot_board_new        (ArStyle        *style,
                                        AisleriotGame  *game);
 void       aisleriot_board_abort_move (AisleriotBoard *board);
 
+gboolean   aisleriot_board_flash_hint (AisleriotBoard *board,
+                                       int             from_slot_id,
+                                       int             n_cards,
+                                       int             to_slot_id);
+
 
 G_END_DECLS

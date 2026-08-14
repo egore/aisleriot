@@ -2105,23 +2105,99 @@ aisleriot_game_button_double_clicked_lambda (AisleriotGame *game,
 }
 
 /**
+ * aisleriot_hint_has_location:
+ * @hint: an #AisleriotHint
+ *
+ * Returns: whether @hint identifies at least one concrete slot, and so can be
+ *   shown by flashing cards on the board rather than only as text
+ */
+gboolean
+aisleriot_hint_has_location (const AisleriotHint *hint)
+{
+  g_return_val_if_fail (hint != NULL, FALSE);
+
+  return hint->from_slot_id >= 0 || hint->to_slot_id >= 0;
+}
+
+/**
+ * aisleriot_hint_clear:
+ * @hint: an #AisleriotHint
+ *
+ * Frees the contents of @hint and resets it to the empty state.
+ */
+void
+aisleriot_hint_clear (AisleriotHint *hint)
+{
+  g_return_if_fail (hint != NULL);
+
+  g_clear_pointer (&hint->message, g_free);
+  hint->from_slot_id = -1;
+  hint->n_cards = 0;
+  hint->to_slot_id = -1;
+}
+
+/* Reads the optional trailing location elements of a type-0 hint, as produced
+ * by (hint-with-location) in api.scm: (0 message from-slot n-cards to-slot).
+ * Older-style hints stop after the message, so a missing or malformed tail is
+ * not an error; it just means the hint can't be pointed at on the board.
+ */
+static void
+game_scm_hint_get_location (SCM hint,
+                            AisleriotHint *location)
+{
+  SCM rest;
+  int values[3];
+  guint i;
+
+  rest = SCM_CDDR (hint); /* skip the type and the message */
+
+  for (i = 0; i < G_N_ELEMENTS (values); ++i) {
+    SCM value;
+
+    if (!scm_is_pair (rest))
+      return;
+
+    value = SCM_CAR (rest);
+    if (!scm_is_integer (value))
+      return;
+
+    values[i] = scm_to_int (value);
+    rest = SCM_CDR (rest);
+  }
+
+  location->from_slot_id = values[0];
+  location->n_cards = values[1];
+  location->to_slot_id = values[2];
+}
+
+/**
  * aisleriot_game_get_hint:
  * @game:
+ * @hint: (out): an #AisleriotHint to fill in
  *
- * Gets a hint.
+ * Gets a hint. On success @hint is filled in and must be freed with
+ * aisleriot_hint_clear().
  *
- * Returns: a newly allocated string containing the hint message
+ * Returns: %TRUE if a hint was obtained
  */
-char *
-aisleriot_game_get_hint (AisleriotGame *game)
+gboolean
+aisleriot_game_get_hint (AisleriotGame *game,
+                         AisleriotHint *hint_out)
 {
   SCM hint;
   SCM string1, string2;
   char *message = NULL;
   char *str1, *str2;
 
+  g_return_val_if_fail (hint_out != NULL, FALSE);
+
+  hint_out->message = NULL;
+  hint_out->from_slot_id = -1;
+  hint_out->n_cards = 0;
+  hint_out->to_slot_id = -1;
+
   if (!game_scm_call (game->lambdas[HINT_LAMBDA], NULL, 0, &hint))
-    return NULL;
+    return FALSE;
 
   scm_dynwind_begin (0);
 
@@ -2141,6 +2217,7 @@ aisleriot_game_get_hint (AisleriotGame *game)
         break;
 
       message = g_strdup (str1);
+      game_scm_hint_get_location (hint, hint_out);
       break;
 
     case 1:
@@ -2214,7 +2291,16 @@ aisleriot_game_get_hint (AisleriotGame *game)
 
   scm_dynwind_end ();
 
-  return message;
+  if (message == NULL) {
+    hint_out->from_slot_id = -1;
+    hint_out->n_cards = 0;
+    hint_out->to_slot_id = -1;
+    return FALSE;
+  }
+
+  hint_out->message = message;
+
+  return TRUE;
 }
 
 /**

@@ -134,6 +134,16 @@ typedef struct _AisleriotBoardPrivate
   /* Highlight */
   ArSlot *highlight_slot;
 
+  /* Hint flashing. The source cards are flashed first, then the destination,
+   * so the blink shows the direction of the suggested move.
+   */
+  ArSlot *flash_from_slot;
+  int flash_from_card_id; /* first flashed card in flash_from_slot, or -1 for the empty slot */
+  ArSlot *flash_to_slot;
+  int flash_to_card_id;
+  guint flash_timeout_id;
+  guint flash_step;
+
   /* Status message */
   const char *status_message; /* interned */
 
@@ -152,6 +162,8 @@ typedef struct _AisleriotBoardPrivate
   guint show_selection : 1;
   guint show_highlight : 1;
   guint show_status_messages : 1;
+
+  guint flash_static : 1; /* light the cards steadily instead of blinking them */
 
   guint force_geometry_update : 1;
 } AisleriotBoardPrivate;
@@ -190,6 +202,7 @@ static void slot_update_card_images      (AisleriotBoard *board,
 static void slot_update_card_images_full (AisleriotBoard *board,
                                           ArSlot *slot,
                                           int highlight_start_card_id);
+static void aisleriot_board_stop_flash    (AisleriotBoard *board);
 
 
 G_DEFINE_TYPE_WITH_PRIVATE (AisleriotBoard, aisleriot_board, GTK_TYPE_DRAWING_AREA);
@@ -1086,6 +1099,292 @@ highlight_drop_target (AisleriotBoard *board,
   slot_update_card_images_full (board, slot, ((int) slot->cards->len) - 1);
 }
 
+/* Hint flashing */
+
+/* Duration of a single on or off phase of the blink, in milliseconds. */
+#define FLASH_INTERVAL (90)
+
+/* The blink runs source-on, source-off, ..., then destination-on,
+ * destination-off, ..., so the eye is drawn from the cards to move to the
+ * place to move them to.
+ */
+#define FLASH_N_BLINKS (2)
+#define FLASH_FROM_STEPS (2 * FLASH_N_BLINKS)
+#define FLASH_N_STEPS (2 * FLASH_FROM_STEPS)
+
+/* How long the cards stay lit when animations are disabled. */
+#define FLASH_STATIC_DURATION (1500)
+
+/* Returns the slot flashed during @step, or NULL if nothing is lit then.
+ * @card_id is set to the first card of that slot to light up.
+ */
+static ArSlot *
+flash_slot_for_step (AisleriotBoard *board,
+                     guint step,
+                     int *card_id)
+{
+  AisleriotBoardPrivate *priv = aisleriot_board_get_instance_private (board);
+  ArSlot *slot;
+  int id;
+
+  if (step >= FLASH_N_STEPS)
+    return NULL;
+
+  if (step < FLASH_FROM_STEPS) {
+    slot = priv->flash_from_slot;
+    id = priv->flash_from_card_id;
+  } else {
+    slot = priv->flash_to_slot;
+    id = priv->flash_to_card_id;
+  }
+
+  if (slot == NULL)
+    return NULL;
+
+  /* Odd steps are the "off" phase of the blink. */
+  if ((step & 1) != 0)
+    return NULL;
+
+  if (card_id != NULL)
+    *card_id = id;
+
+  return slot;
+}
+
+/* Returns the id of the first card of @slot that is lit right now, or
+ * G_MAXINT if none of it is being flashed. Used by the drawing code.
+ */
+static int
+flash_start_card_id (AisleriotBoard *board,
+                     ArSlot *slot)
+{
+  AisleriotBoardPrivate *priv = aisleriot_board_get_instance_private (board);
+
+  if (slot == NULL)
+    return G_MAXINT;
+
+  /* When animations are off, both ends stay lit for the whole duration. */
+  if (priv->flash_static) {
+    if (slot == priv->flash_from_slot)
+      return priv->flash_from_card_id;
+    if (slot == priv->flash_to_slot)
+      return priv->flash_to_card_id;
+    return G_MAXINT;
+  }
+
+  {
+    int card_id = -1;
+
+    if (flash_slot_for_step (board, priv->flash_step, &card_id) == slot)
+      return card_id;
+  }
+
+  return G_MAXINT;
+}
+
+/* Queues a redraw of the cards a slot's flash covers. */
+static void
+flash_invalidate_slot (AisleriotBoard *board,
+                       ArSlot *slot,
+                       int card_id)
+{
+  GtkWidget *widget = GTK_WIDGET (board);
+  GdkRectangle rect;
+
+  if (slot == NULL || !gtk_widget_get_realized (widget))
+    return;
+
+  get_rect_by_slot_and_card (board, slot, card_id,
+                             card_id < 0 ? 1 : ((int) slot->cards->len) - card_id,
+                             &rect);
+  gdk_window_invalidate_rect (gtk_widget_get_window (widget), &rect, FALSE);
+}
+
+/* Queues a redraw of the cards flashed in @step. */
+static void
+flash_invalidate_step (AisleriotBoard *board,
+                       guint step)
+{
+  ArSlot *slot;
+  int card_id = -1;
+
+  /* Use the "on" phase of the same blink, since the "off" phase covers the
+   * same cards but reports no slot.
+   */
+  slot = flash_slot_for_step (board, step & ~1u, &card_id);
+  flash_invalidate_slot (board, slot, card_id);
+}
+
+/* Queues a redraw of everything the current flash covers. */
+static void
+flash_invalidate_all (AisleriotBoard *board)
+{
+  AisleriotBoardPrivate *priv = aisleriot_board_get_instance_private (board);
+
+  if (priv->flash_static) {
+    flash_invalidate_slot (board, priv->flash_from_slot, priv->flash_from_card_id);
+    flash_invalidate_slot (board, priv->flash_to_slot, priv->flash_to_card_id);
+    return;
+  }
+
+  flash_invalidate_step (board, priv->flash_step);
+}
+
+static gboolean
+flash_timeout_cb (AisleriotBoard *board)
+{
+  AisleriotBoardPrivate *priv = aisleriot_board_get_instance_private (board);
+
+  /* Without animations there is a single lit phase; just end it. */
+  if (priv->flash_static) {
+    priv->flash_timeout_id = 0;
+    aisleriot_board_stop_flash (board);
+    return G_SOURCE_REMOVE;
+  }
+
+  /* Redraw the cards we were showing, then those we are about to show. */
+  flash_invalidate_step (board, priv->flash_step);
+  priv->flash_step++;
+
+  if (priv->flash_step >= FLASH_N_STEPS) {
+    priv->flash_timeout_id = 0;
+    aisleriot_board_stop_flash (board);
+    return G_SOURCE_REMOVE;
+  }
+
+  flash_invalidate_step (board, priv->flash_step);
+
+  return G_SOURCE_CONTINUE;
+}
+
+static void
+aisleriot_board_stop_flash (AisleriotBoard *board)
+{
+  AisleriotBoardPrivate *priv = aisleriot_board_get_instance_private (board);
+
+  if (priv->flash_from_slot == NULL &&
+      priv->flash_to_slot == NULL &&
+      priv->flash_timeout_id == 0)
+    return;
+
+  if (priv->flash_timeout_id != 0) {
+    g_source_remove (priv->flash_timeout_id);
+    priv->flash_timeout_id = 0;
+  }
+
+  /* Repaint whatever is currently lit before dropping the slots. */
+  flash_invalidate_all (board);
+
+  priv->flash_from_slot = NULL;
+  priv->flash_from_card_id = -1;
+  priv->flash_to_slot = NULL;
+  priv->flash_to_card_id = -1;
+  priv->flash_step = 0;
+  priv->flash_static = FALSE;
+}
+
+/*
+ * aisleriot_board_flash_hint:
+ * @board:
+ * @from_slot_id: the slot to move cards off, or -1
+ * @n_cards: the number of cards to move off @from_slot_id
+ * @to_slot_id: the slot to move cards onto, or -1
+ *
+ * Briefly blinks the cards a hint refers to, so the player can see the
+ * suggested move on the board instead of reading it as text.
+ *
+ * Returns: %TRUE if anything is going to be flashed
+ */
+gboolean
+aisleriot_board_flash_hint (AisleriotBoard *board,
+                            int from_slot_id,
+                            int n_cards,
+                            int to_slot_id)
+{
+  AisleriotBoardPrivate *priv;
+  GPtrArray *slots;
+  ArSlot *from_slot = NULL, *to_slot = NULL;
+  guint i;
+
+  g_return_val_if_fail (AISLERIOT_IS_BOARD (board), FALSE);
+
+  priv = aisleriot_board_get_instance_private (board);
+
+  aisleriot_board_stop_flash (board);
+
+  if (priv->game == NULL || !priv->geometry_set)
+    return FALSE;
+
+  /* The ids come from the game's scheme code, so don't trust them. */
+  slots = aisleriot_game_get_slots (priv->game);
+  for (i = 0; i < slots->len; ++i) {
+    ArSlot *slot = slots->pdata[i];
+
+    if (slot->id == from_slot_id)
+      from_slot = slot;
+    if (slot->id == to_slot_id)
+      to_slot = slot;
+  }
+
+  /* A hint that points at a slot and back at itself would blink the same
+   * cards twice; just show it once.
+   */
+  if (to_slot == from_slot)
+    to_slot = NULL;
+
+  if (from_slot == NULL && to_slot == NULL)
+    return FALSE;
+
+  if (from_slot != NULL) {
+    int n_slot_cards = (int) from_slot->cards->len;
+
+    /* Flash the top @n_cards cards, clamping to what's actually visible. */
+    if (n_cards < 1)
+      n_cards = 1;
+    if (n_cards > (int) from_slot->exposed)
+      n_cards = (int) from_slot->exposed;
+
+    priv->flash_from_slot = from_slot;
+    priv->flash_from_card_id = n_slot_cards > 0 ? n_slot_cards - n_cards : -1;
+  }
+
+  if (to_slot != NULL) {
+    int n_slot_cards = (int) to_slot->cards->len;
+
+    /* Only the card being landed on matters at the destination. */
+    priv->flash_to_slot = to_slot;
+    priv->flash_to_card_id = n_slot_cards > 0 ? n_slot_cards - 1 : -1;
+  }
+
+  priv->flash_step = 0;
+
+  /* Respect the user's "reduce animation" preference: light both ends
+   * steadily instead of blinking them. Note this reads the GTK setting
+   * directly rather than ar_style_get_enable_animations(), since the latter
+   * also requires ArStyle:enable-animations, which nothing ever turns on.
+   */
+  priv->flash_static = FALSE;
+  {
+    GtkSettings *settings = gtk_widget_get_settings (GTK_WIDGET (board));
+
+    if (settings != NULL) {
+      gboolean enable_animations = TRUE;
+
+      g_object_get (settings, "gtk-enable-animations", &enable_animations, NULL);
+      priv->flash_static = !enable_animations;
+    }
+  }
+
+  flash_invalidate_all (board);
+
+  priv->flash_timeout_id =
+    g_timeout_add (priv->flash_static ? FLASH_STATIC_DURATION : FLASH_INTERVAL,
+                   (GSourceFunc) flash_timeout_cb,
+                   board);
+
+  return TRUE;
+}
+
 static void
 reveal_card (AisleriotBoard *board,
              ArSlot *slot,
@@ -1140,6 +1439,7 @@ clear_state (AisleriotBoard *board)
   drag_end (board, FALSE /* FIXMEchpe ? */);
 
   reveal_card (board, NULL, -1);
+  aisleriot_board_stop_flash (board);
 
   priv->click_status = STATUS_NONE;
   priv->last_clicked_slot = NULL;
@@ -1848,6 +2148,14 @@ game_cleared_cb (AisleriotGame *game,
   priv->selection_slot = NULL;
   priv->show_card_slot = NULL;
 
+  /* The slots are about to go away, so don't touch them on the way out. */
+  if (priv->flash_timeout_id != 0) {
+    g_source_remove (priv->flash_timeout_id);
+    priv->flash_timeout_id = 0;
+  }
+  priv->flash_from_slot = NULL;
+  priv->flash_to_slot = NULL;
+
   clear_state (board);
 }
 
@@ -1917,6 +2225,10 @@ slot_changed_cb (AisleriotGame *game,
   }
   if (slot == priv->highlight_slot) {
     highlight_drop_target (board, NULL);
+  }
+  if (slot == priv->flash_from_slot || slot == priv->flash_to_slot) {
+    /* The hint no longer describes the board; stop pointing at it. */
+    aisleriot_board_stop_flash (board);
   }
 }
 
@@ -2958,7 +3270,8 @@ aisleriot_board_draw (GtkWidget *widget,
     cairo_pattern_set_matrix (pattern, &matrix);
     cairo_paint (cr);
 
-    if (G_UNLIKELY (hslot == highlight_slot)) {
+    if (G_UNLIKELY (hslot == highlight_slot ||
+                    flash_start_card_id (board, hslot) != G_MAXINT)) {
       cairo_save (cr);
       ar_style_get_selection_color (priv->style, &color);
       gdk_cairo_set_source_rgba (cr, &color);
@@ -2979,6 +3292,7 @@ draw_cards:
     GdkRectangle card_rect;
     guint j, n_cards;
     int highlight_start_card_id = G_MAXINT;
+    int flash_start_card_id_for_slot;
 
     n_cards = cards->len;
     if (n_cards == 0)
@@ -2992,6 +3306,12 @@ draw_cards:
                            priv->show_selection)) {
       highlight_start_card_id = priv->selection_start_card_id;
     }
+
+    /* A hint being flashed lights up its cards on top of anything else. */
+    flash_start_card_id_for_slot = flash_start_card_id (board, hslot);
+    if (G_UNLIKELY (flash_start_card_id_for_slot != G_MAXINT))
+      highlight_start_card_id = MIN (highlight_start_card_id,
+                                     MAX (flash_start_card_id_for_slot, 0));
 
     card_rect.x = hslot->rect.x;
     card_rect.y = hslot->rect.y;
@@ -3191,6 +3511,9 @@ aisleriot_board_init (AisleriotBoard *board)
 
   priv->show_card_id = -1;
 
+  priv->flash_from_card_id = -1;
+  priv->flash_to_card_id = -1;
+
   priv->card_cache = ar_card_surface_cache_new ();
   // FIXMEchpe connect changed handler
 
@@ -3210,6 +3533,11 @@ aisleriot_board_dispose (GObject *object)
 {
   AisleriotBoard *board = AISLERIOT_BOARD (object);
   AisleriotBoardPrivate *priv = aisleriot_board_get_instance_private (board);
+
+  if (priv->flash_timeout_id != 0) {
+    g_source_remove (priv->flash_timeout_id);
+    priv->flash_timeout_id = 0;
+  }
 
   if (priv->style != NULL) {
     _ar_style_gtk_detach (priv->style, GTK_WIDGET (board));

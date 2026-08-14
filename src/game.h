@@ -197,7 +197,29 @@ gboolean aisleriot_game_button_clicked_lambda (AisleriotGame * game,
 gboolean aisleriot_game_button_double_clicked_lambda (AisleriotGame * game,
                                                       int slot_id);
 
-char *aisleriot_game_get_hint (AisleriotGame *game);
+/* A hint, as returned by aisleriot_game_get_hint().
+ *
+ * @message is always set. The location fields describe which cards the hint
+ * is about, so the board can flash them; games that can't point at a specific
+ * card leave them unset, in which case @from_slot_id and @to_slot_id are -1.
+ */
+typedef struct {
+  char *message;
+
+  /* Slot the cards should move off, or -1 if the hint has no source. */
+  int from_slot_id;
+  /* Number of cards to move off the top of @from_slot_id. */
+  int n_cards;
+  /* Slot the cards should move onto, or -1 if the hint has no destination. */
+  int to_slot_id;
+} AisleriotHint;
+
+gboolean aisleriot_hint_has_location (const AisleriotHint *hint);
+
+void aisleriot_hint_clear (AisleriotHint *hint);
+
+gboolean aisleriot_game_get_hint (AisleriotGame *game,
+                                  AisleriotHint *hint);
 
 GList *aisleriot_game_get_options (AisleriotGame * game);
 
