@@ -27,6 +27,10 @@
 #include <glib/gi18n.h>
 #include <gtk/gtk.h>
 
+#ifdef GDK_WINDOWING_QUARTZ
+#include <gdk/gdkquartz.h>
+#endif
+
 #include "ar-debug.h"
 #include "ar-stock.h"
 #include "ar-sound.h"
@@ -172,12 +176,56 @@ static GActionEntry app_entries[] = {
   { "quit", action_quit, NULL, NULL, NULL },
 };
 
+#ifdef GDK_WINDOWING_QUARTZ
+
+static void (*dialog_parent_constructed) (GObject *object);
+
+/* GtkDialog's template always installs a header bar, which switches the
+ * window to an RGBA visual for client-side shadows. Without use-header-bar,
+ * constructed() removes the header bar again but leaves the RGBA visual
+ * behind. The Quartz backend then creates a non-opaque NSWindow, and since
+ * macOS 27 the native title bar of such a window is drawn fully transparent.
+ */
+static void
+dialog_constructed_reset_visual (GObject *object)
+{
+  GtkWidget *widget = GTK_WIDGET (object);
+
+  dialog_parent_constructed (object);
+
+  if (gtk_window_get_titlebar (GTK_WINDOW (widget)) == NULL)
+    gtk_widget_set_visual (widget,
+                           gdk_screen_get_system_visual (gtk_widget_get_screen (widget)));
+}
+
+static void
+install_quartz_dialog_visual_fix (void)
+{
+  GObjectClass *klass;
+
+  if (!GDK_IS_QUARTZ_DISPLAY (gdk_display_get_default ()))
+    return;
+
+  /* Must run before any GtkDialog subclass is instantiated, since subclasses
+   * that do not override constructed() copy the vfunc at class init.
+   */
+  klass = g_type_class_ref (GTK_TYPE_DIALOG);
+  dialog_parent_constructed = klass->constructed;
+  klass->constructed = dialog_constructed_reset_visual;
+}
+
+#endif /* GDK_WINDOWING_QUARTZ */
+
 static void
 ar_application_startup (GApplication *application)
 {
   ArApplication *self = AR_APPLICATION (application);
 
   G_APPLICATION_CLASS (ar_application_parent_class)->startup (application);
+
+#ifdef GDK_WINDOWING_QUARTZ
+  install_quartz_dialog_visual_fix ();
+#endif
 
   ar_sound_enable (FALSE);
   ar_stock_init ();
